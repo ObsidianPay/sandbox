@@ -79,7 +79,11 @@ const sinkUrl = `http://127.0.0.1:${sink.address().port}/hook`;
 
 // ---- Payments API ----------------------------------------------------------------------------------
 {
-  const keys = (await call("POST", "/sandbox/merchants", { body: { name: "Smoke Test Store", webhook_url: sinkUrl } })).json;
+  // A public deployment refuses webhooks to private addresses like this test's receiver: then
+  // the webhook check is skipped.
+  let keys = (await call("POST", "/sandbox/merchants", { body: { name: "Smoke Test Store", webhook_url: sinkUrl } })).json;
+  const webhooksLocal = !!keys?.api_key;
+  if (!webhooksLocal) keys = (await call("POST", "/sandbox/merchants", { body: { name: "Smoke Test Store" } })).json;
   check("payments: own keys", keys?.api_key?.startsWith("snd_"), JSON.stringify(keys));
   const sk = { "api-key": keys.api_key };
   const pk = { "api-key": keys.publishable_key };
@@ -122,7 +126,8 @@ const sinkUrl = `http://127.0.0.1:${sink.address().port}/hook`;
 
   await new Promise((r) => setTimeout(r, 700));
   const hook = received.find((x) => x.raw.includes(p.payment_id) && x.raw.includes("payment_succeeded"));
-  check("webhook delivered and signed", hook && hook.sig === hmac(keys.signing_key, hook.raw), JSON.stringify(received.map((x) => x.raw.slice(0, 80))));
+  if (webhooksLocal) check("webhook delivered and signed", hook && hook.sig === hmac(keys.signing_key, hook.raw), JSON.stringify(received.map((x) => x.raw.slice(0, 80))));
+  else console.log("skip webhook delivery (private webhook addresses refused here)");
 
   const r1 = await call("POST", "/refunds", { headers: sk, body: { payment_id: p.payment_id, amount: 500, reason: "damaged" } });
   check("refund: partial succeeds", r1.json?.status === "succeeded", r1.text);
