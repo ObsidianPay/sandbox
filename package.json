@@ -1,0 +1,14 @@
+{
+  "name": "obsidianpay-sandbox",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Test copies of the Obsidian Pay APIs, for building and testing integrations",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "ALLOW_PRIVATE_WEBHOOKS=1 LOG_REQUESTS=1 node --watch src/server.mjs",
+    "test": "node test/smoke.mjs",
+    "test:browser": "node test/browser.mjs"
+  }
+}
