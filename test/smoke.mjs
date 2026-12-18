@@ -39,7 +39,8 @@ const sinkUrl = `http://127.0.0.1:${sink.address().port}/hook`;
   const login = await call("POST", "/api/v1/Users/login", { body: { email: "ana@sandbox.obsidianpay.bz", password: "sandbox-password" } });
   check("core: login", login.status === 200 && login.json.data.accessToken, login.text);
   const auth = { Authorization: `Bearer ${login.json.data.accessToken}` };
-  const id = login.json.data.userId;
+  // The user's ID is the access token's `sub`, as in production.
+  const id = JSON.parse(Buffer.from(login.json.data.accessToken.split(".")[1], "base64url").toString()).sub;
   const bal = await call("GET", `/api/v1/Users/${id}/balance`, { headers: auth });
   check("core: balance in an envelope", bal.json?.success === true && bal.json.data.currency === "BZD", bal.text);
   const before = bal.json.data.availableBalance;
@@ -69,6 +70,10 @@ const sinkUrl = `http://127.0.0.1:${sink.address().port}/hook`;
   const grant = await call("POST", "/api/v1/Security/totp/verify", { headers: auth, body: { code: "123456" } });
   const online2 = await call("PUT", `/api/v1/cards/${cardId}/online`, { headers: { ...auth, "X-Step-Up": grant.json.data.token }, body: { enabled: true, mode: "CODE_ONLY", codeByEmail: true, codeByAuthenticator: false } });
   check("core: with a step-up grant it works", online2.json?.data?.online?.enabled === true, online2.text);
+  const paidByCard = await call("POST", "/api/v1/Transaction/purchase", { headers: auth, body: { merchantId: "mer_meridian", amount: 3, cardId } });
+  const cardTx = await call("GET", `/api/v1/cards/${cardId}/transactions`, { headers: auth });
+  check("core: a card's transactions list its purchase", paidByCard.json?.data?.referenceId &&
+    cardTx.json?.data?.transactions?.some((t) => t.referenceId === paidByCard.json.data.referenceId && t.cardId === cardId), cardTx.text);
   await call("DELETE", "/api/v1/Security/totp", { headers: auth, body: { code: "123456" } });
   const noAuth = await call("GET", `/api/v1/Users/${id}`);
   check("core: no token is 401", noAuth.status === 401, noAuth.text);

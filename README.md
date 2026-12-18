@@ -77,6 +77,8 @@ Refund test triggers:
 
 Card taps answer `403`: they need a real terminal and chip.
 
+Access tokens are JWTs whose `sub` is the user's ID, as in production.
+
 Shared accounts: `ana@sandbox.obsidianpay.bz` and `ben@sandbox.obsidianpay.bz`, with the
 password `sandbox-password`. Pay the merchant `mer_meridian`. The shared accounts are rebuilt
 every hour.

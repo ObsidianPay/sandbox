@@ -3,7 +3,23 @@
 // type urn:ocs:error:<code>.
 import { HttpError } from "./http.mjs";
 import { cap } from "./store.mjs";
+import { createHmac, randomBytes } from "node:crypto";
+
 import { now, safeEqual, shortId, token, uuid } from "./util.mjs";
+
+// Access tokens are JWTs like production's, so apps can read the user's ID from `sub`. Signed
+// with a key made at start-up: they're checked by looking them up, not by their signature.
+const JWT_KEY = randomBytes(32);
+const b64url = (v) => Buffer.from(typeof v === "string" ? v : JSON.stringify(v)).toString("base64url");
+function accessTokenFor(user, expiresIn) {
+  const iat = Math.floor(Date.now() / 1000);
+  const body = `${b64url({ alg: "HS256", typ: "JWT" })}.${b64url({
+    iss: "https://sandbox.obsidianpay.bz", aud: "obsidianpay-sandbox", sub: user.id, iat, exp: iat + expiresIn,
+    email: user.email, preferred_username: user.username, given_name: user.firstName, family_name: user.lastName,
+    roles: ["customer", "merchant"], jti: uuid(),
+  })}`;
+  return `${body}.${createHmac("sha256", JWT_KEY).update(body).digest("base64url")}`;
+}
 
 export const SANDBOX_CODE = "123456"; // the authenticator code that always works here
 const START_BALANCE = 500;
@@ -138,14 +154,14 @@ export function registerCore(router, { store }) {
   }
 
   function issueTokens(user) {
-    const accessToken = token("sbx_at_", 32);
+    const accessToken = accessTokenFor(user, 3600);
     const refreshToken = token("sbx_rt_", 32);
     data.sessions[accessToken] = { userId: user.id, expiresAt: new Date(Date.now() + 3_600_000).toISOString(), created: now() };
     data.refreshTokens[refreshToken] = { userId: user.id, created: now() };
     cap(data.sessions, 20000);
     cap(data.refreshTokens, 20000);
     touch();
-    return { accessToken, refreshToken, expiresIn: 3600, userId: user.id };
+    return { accessToken, refreshToken, expiresIn: 3600 };
   }
 
   /** Sensitive actions need a fresh step-up grant in X-Step-Up. */
@@ -161,7 +177,7 @@ export function registerCore(router, { store }) {
   }
 
   // ---- ledger ---------------------------------------------------------------------------------
-  function ledger({ type, from, to, amount, state, note, channel = "APP", escrowUntil = null, parent = null }) {
+  function ledger({ type, from, to, amount, state, note, channel = "APP", escrowUntil = null, parent = null, cardId = null }) {
     const t = {
       transactionId: uuid(),
       referenceId: uuid(),
@@ -178,6 +194,7 @@ export function registerCore(router, { store }) {
       channel,
       escrowUntil,
       parentReferenceId: parent,
+      cardId,
     };
     data.transactions[t.referenceId] = t;
     cap(data.transactions, 50000, "createdAt");
@@ -216,6 +233,7 @@ export function registerCore(router, { store }) {
     note: t.note,
     failReason: t.failReason,
     channel: t.channel,
+    cardId: t.cardId || null,
   });
 
   function spend(user, amount) {
@@ -232,15 +250,15 @@ export function registerCore(router, { store }) {
   }
 
   /** A payment from one account to another: instant, or held in escrow for a fee. */
-  function transfer(user, { to, amount, note, useEscrow, gasTier, type }) {
+  function transfer(user, { to, amount, note, useEscrow, gasTier, type, cardId = null }) {
     spend(user, amount);
     if (to === user.id) throw problem(400, "core::kineto::p2p::self", "You can't send money to yourself.");
-    if (!useEscrow) return ledger({ type, from: user.id, to, amount, state: "PROCESSED", note });
+    if (!useEscrow) return ledger({ type, from: user.id, to, amount, state: "PROCESSED", note, cardId });
     const tier = tierFor(gasTier);
     const fee = round2((amount * Number(tier.feePercent)) / 100);
     spend(user, amount + fee);
     const until = new Date(Date.now() + tier.escrowWindowSeconds * 1000).toISOString();
-    const t = ledger({ type, from: user.id, to, amount, state: "PROCESSING", note, escrowUntil: until });
+    const t = ledger({ type, from: user.id, to, amount, state: "PROCESSING", note, escrowUntil: until, cardId });
     ledger({ type: "FEE", from: user.id, to: null, amount: fee, state: "PROCESSED", note: `Escrow fee (${tier.tierName})`, channel: "SYSTEM", parent: t.referenceId });
     return t;
   }
@@ -424,7 +442,14 @@ export function registerCore(router, { store }) {
     const u = caller(req);
     const m = Object.values(data.users).find((x) => x.merchantId === body.merchantId);
     if (!m) throw problem(400, "core::kineto::purchase::merchant::invalid", "Unknown merchant. In the sandbox, try mer_meridian.");
-    const t = transfer(u, { to: m.id, amount: Number(body.amount), note: body.note, useEscrow: !!body.useEscrow, gasTier: body.gasTier, type: "PURCHASE" });
+    let cardId = null;
+    if (body.cardId) {
+      const card = data.cards[body.cardId];
+      if (!card || card.userId !== u.id) throw problem(404, "core::tessera::not_found", "Card not found.");
+      if (card.status !== "ACTIVE" || card.frozen) throw problem(400, "core::tessera::unusable", "This card can't pay right now.");
+      cardId = card.id;
+    }
+    const t = transfer(u, { to: m.id, amount: Number(body.amount), note: body.note, useEscrow: !!body.useEscrow, gasTier: body.gasTier, type: "PURCHASE", cardId });
     return initiated(t, "Paid.");
   });
 
@@ -574,6 +599,17 @@ export function registerCore(router, { store }) {
 
   router.post("/api/v1/cards", () => {
     throw problem(403, "core::auth::forbidden", "Cards are issued by Obsidian Pay staff. Every sandbox account starts with one.");
+  });
+
+  router.get("/api/v1/cards/:id/transactions", ({ req, params, query }) => {
+    const { u, c } = ownCard(req, params.id);
+    const own = new Set(Object.values(data.transactions).filter((t) => t.cardId === c.id).map((t) => t.referenceId));
+    const all = Object.values(data.transactions)
+      .filter((t) => own.has(t.referenceId) || (t.parentReferenceId && own.has(t.parentReferenceId)))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const page = Math.max(1, Number(query.page) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 20));
+    return ok({ transactions: all.slice((page - 1) * pageSize, page * pageSize).map((t) => txView(t, u.id)), totalCount: all.length });
   });
 
   router.get("/api/v1/cards/:id", ({ req, params }) => ok(cardView(ownCard(req, params.id).c)));
