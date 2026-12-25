@@ -1,19 +1,24 @@
 // Obsidian Pay Sandbox: test copies of the Payments API (Orion) and the Obsidian Pay API
 // (ObsidianCore) in one small process, plus the checkout page the web SDK sends customers to.
-// Node 22+, no dependencies.
+// Node 22+, no dependencies. Run it as a server, or import `handler` on serverless hosting.
 import { createServer } from "node:http";
 
 import { registerCore } from "./core.mjs";
 import { cors, createRouter, HttpError, parseBody, rateLimiter, readBody, send } from "./http.mjs";
 import { checkoutPage, consolePage, messagePage } from "./pages.mjs";
 import { newMerchant, registerPayments } from "./payments.mjs";
+import { redisFromEnv } from "./redis.mjs";
 import { createStore } from "./store.mjs";
 import { checkWebhookUrl, createWebhooks } from "./webhooks.mjs";
 
 const PORT = Number(process.env.PORT || 5600);
-const PUBLIC_URL = (process.env.PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/$/, "");
+const VERCEL_HOST = process.env.VERCEL_ENV === "production" ? process.env.VERCEL_PROJECT_PRODUCTION_URL : process.env.VERCEL_URL;
+const PUBLIC_URL = (process.env.PUBLIC_URL || (VERCEL_HOST ? `https://${VERCEL_HOST}` : `http://localhost:${PORT}`)).replace(/\/$/, "");
 const ALLOW_PRIVATE_WEBHOOKS = process.env.ALLOW_PRIVATE_WEBHOOKS === "1";
-const store = createStore(process.env.DATA_FILE || null);
+const redis = redisFromEnv();
+// Without shared storage, serverless instances would each have their own payments and sign-ins.
+if (process.env.VERCEL && !redis) throw new Error("Set KV_REST_API_URL and KV_REST_API_TOKEN: the sandbox needs Redis on Vercel.");
+const store = createStore(process.env.DATA_FILE || null, redis);
 const { data } = store;
 
 // The shared merchant whose keys are published, plus any fixed merchants from SANDBOX_MERCHANTS
@@ -24,17 +29,35 @@ const SHARED_KEYS = {
   publishable_key: "pk_snd_shared_sandbox_key",
   signing_key: "whsec_shared_sandbox_signing_key",
 };
-if (!data.merchants[SHARED_KEYS.merchant_id]) newMerchant(store, { name: "Sandbox Shared Store", keys: SHARED_KEYS });
-for (const m of JSON.parse(process.env.SANDBOX_MERCHANTS || "[]")) {
-  const existing = data.merchants[m.merchant_id];
-  if (existing) Object.assign(existing, m);
-  else newMerchant(store, { name: m.name, webhook_url: m.webhook_url, return_url: m.return_url, keys: m });
+const FIXED_MERCHANTS = JSON.parse(process.env.SANDBOX_MERCHANTS || "[]");
+function seedMerchants() {
+  if (!data.merchants[SHARED_KEYS.merchant_id]) newMerchant(store, { name: "Sandbox Shared Store", keys: SHARED_KEYS });
+  for (const m of FIXED_MERCHANTS) {
+    const existing = data.merchants[m.merchant_id];
+    if (!existing) newMerchant(store, { name: m.name, webhook_url: m.webhook_url, return_url: m.return_url, keys: m });
+    else if (Object.entries(m).some(([k, v]) => existing[k] !== v)) {
+      Object.assign(existing, m);
+      store.touch();
+    }
+  }
 }
 
 const router = createRouter();
 const webhooks = createWebhooks({ store, allowPrivate: ALLOW_PRIVATE_WEBHOOKS });
 const payments = registerPayments(router, { store, webhooks, publicUrl: PUBLIC_URL });
-registerCore(router, { store });
+const core = registerCore(router, { store });
+
+/** Seeds what's missing and does whatever has come due. */
+function tick() {
+  seedMerchants();
+  core.tick();
+  payments.tick();
+  if (store.shared) webhooks.tick();
+}
+if (!store.shared) {
+  tick();
+  setInterval(tick, 1_000).unref();
+}
 
 // ---- the console ------------------------------------------------------------------------------
 router.get("/", () => consolePage({ publicUrl: PUBLIC_URL, shared: data.merchants[SHARED_KEYS.merchant_id] }));
@@ -102,7 +125,7 @@ router.post("/checkout/pay/:id", ({ params, query, body }) => {
 // ---- the server ----------------------------------------------------------------------------------------
 const allowed = rateLimiter(Number(process.env.RATE_LIMIT_PER_MINUTE || 600));
 
-const server = createServer(async (req, res) => {
+export async function handler(req, res) {
   cors(req, res);
   if (req.method === "OPTIONS") return send(res, 204);
   const ip = String(req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.socket.remoteAddress).split(",")[0].trim();
@@ -121,7 +144,18 @@ const server = createServer(async (req, res) => {
   try {
     const raw = ["POST", "PUT", "DELETE"].includes(req.method) ? await readBody(req) : "";
     const body = parseBody(raw, String(req.headers["content-type"] || ""));
-    const result = await found.handler({ req, params: found.params, query: Object.fromEntries(url.searchParams), body });
+    let result;
+    try {
+      result = await store.transaction(() => {
+        if (store.shared) tick();
+        return found.handler({ req, params: found.params, query: Object.fromEntries(url.searchParams), body });
+      });
+    } finally {
+      // Before responding: a serverless instance may freeze once the response is out.
+      if (store.shared) await webhooks.flush();
+    }
+    // Slow work, done with the data unlocked.
+    if (result?.after) result = await result.after();
     if (result && typeof result === "object" && "raw" in result) {
       res.writeHead(200, { "Content-Type": result.type, "Cache-Control": "public, max-age=86400" });
       return res.end(result.raw);
@@ -138,7 +172,11 @@ const server = createServer(async (req, res) => {
   } finally {
     if (process.env.LOG_REQUESTS === "1") console.log(`${req.method} ${url.pathname} ${res.statusCode} ${Date.now() - started}ms`);
   }
-});
+}
 
-server.listen(PORT, () =>
-  console.log(`[sandbox] ${PUBLIC_URL} (port ${PORT}, ${process.env.DATA_FILE ? `data in ${process.env.DATA_FILE}` : "in memory"})`));
+if (!process.env.VERCEL) {
+  createServer(handler).listen(PORT, () => {
+    const where = store.shared ? "data in Redis" : process.env.DATA_FILE ? `data in ${process.env.DATA_FILE}` : "in memory";
+    console.log(`[sandbox] ${PUBLIC_URL} (port ${PORT}, ${where})`);
+  });
+}

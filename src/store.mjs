@@ -1,4 +1,5 @@
-// All sandbox data, in memory, optionally snapshotted to a JSON file so a restart keeps it.
+// All sandbox data. On a server it's in memory, optionally snapshotted to a JSON file so a restart
+// keeps it. On serverless hosting it's kept in Redis (see redis.mjs).
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const empty = () => ({
@@ -20,7 +21,8 @@ const empty = () => ({
   terminals: {},
 });
 
-export function createStore(file) {
+export function createStore(file, redis = null) {
+  if (redis) return createRedisStore(redis);
   let data = empty();
   if (file && existsSync(file)) {
     try {
@@ -45,9 +47,45 @@ export function createStore(file) {
     data,
     touch: () => (dirty = true),
     save,
-    reset() {
-      Object.assign(data, empty());
-      dirty = true;
+    shared: false,
+    /** One process owns the data, so there's nothing to load or lock. */
+    transaction: async (fn) => fn(),
+  };
+}
+
+/**
+ * Several instances may run at once, so each piece of work locks the data, loads it, changes it
+ * and writes it back. Work inside one instance is queued, as it shares the `data` object.
+ */
+function createRedisStore(redis) {
+  const data = empty();
+  let dirty = false;
+  let queue = Promise.resolve();
+  async function run(fn) {
+    const lock = await redis.lock();
+    try {
+      const saved = await redis.load();
+      for (const k of Object.keys(data)) delete data[k];
+      Object.assign(data, empty(), saved);
+      dirty = false;
+      try {
+        return await fn();
+      } finally {
+        // Also after an error: a refused request can still count, such as a wrong card number.
+        if (dirty) await redis.save(data, lock);
+      }
+    } finally {
+      await redis.unlock(lock);
+    }
+  }
+  return {
+    data,
+    shared: true,
+    touch: () => (dirty = true),
+    transaction(fn) {
+      const result = queue.then(() => run(fn));
+      queue = result.catch(() => {});
+      return result;
     },
   };
 }

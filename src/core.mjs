@@ -130,14 +130,15 @@ export function registerCore(router, { store }) {
       shop.merchantId = "mer_meridian";
     }
   }
-  seed();
   // The shared accounts are rebuilt every hour, so one visitor can't spoil them for the next.
-  setInterval(() => {
+  function rebuild() {
     for (const u of Object.values(data.users).filter((x) => x.system)) delete data.users[u.id];
     for (const [k, t] of Object.entries(data.transactions)) if (!data.users[t.from] && !data.users[t.to]) delete data.transactions[k];
     for (const [k, c] of Object.entries(data.cards)) if (!data.users[c.userId]) delete data.cards[k];
     seed();
-  }, 3_600_000).unref();
+    data.sharedBuiltAt = now();
+    touch();
+  }
 
   // ---- auth -----------------------------------------------------------------------------------
   function caller(req) {
@@ -263,9 +264,22 @@ export function registerCore(router, { store }) {
     return t;
   }
 
-  // Escrow windows end; deposits arrive.
-  setInterval(() => {
+  // Escrow windows end; deposits arrive; expired tokens are dropped.
+  function tick() {
+    seed();
+    if (!data.sharedBuiltAt) {
+      data.sharedBuiltAt = now();
+      touch();
+    } else if (Date.now() - Date.parse(data.sharedBuiltAt) > 3_600_000) rebuild();
     let changed = false;
+    for (const collection of [data.sessions, data.grants]) {
+      for (const [k, v] of Object.entries(collection)) {
+        if (Date.parse(v.expiresAt) < Date.now()) {
+          delete collection[k];
+          changed = true;
+        }
+      }
+    }
     for (const t of Object.values(data.transactions)) {
       if (t.state === "PROCESSING" && t.escrowUntil && Date.parse(t.escrowUntil) < Date.now()) {
         Object.assign(t, { state: "PROCESSED", settledAt: now() });
@@ -277,7 +291,7 @@ export function registerCore(router, { store }) {
       }
     }
     if (changed) touch();
-  }, 2_000).unref();
+  }
 
   const initiated = (t, message) => ok({ referenceId: t.referenceId, state: t.state, message, accepted: true });
 
@@ -738,5 +752,5 @@ export function registerCore(router, { store }) {
     return ok(terminalView(t));
   });
 
-  return { seed };
+  return { tick };
 }

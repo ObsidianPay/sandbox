@@ -155,13 +155,20 @@ export function registerPayments(router, { store, webhooks, publicUrl }) {
     return url.toString();
   }
 
-  // Payments waiting on the customer fail as expired after 15 minutes.
-  setInterval(() => {
+  // Payments waiting on the customer fail as expired after 15 minutes; pending refunds settle.
+  function tick() {
+    for (const r of Object.values(data.refunds)) {
+      if (r.status !== "pending" || !(Date.parse(r.settles_at) <= Date.now())) continue;
+      Object.assign(r, { status: "succeeded", updated: now() });
+      touch();
+      const merchant = data.merchants[r.merchant_id];
+      if (merchant) webhooks.emit(merchant, "refund_succeeded", "refund_details", refundView(r));
+    }
     const cutoff = Date.now();
     for (const p of Object.values(data.payments)) {
       if (p.status === "requires_customer_action" && Date.parse(p.expires_on) < cutoff) settle(p, "expired");
     }
-  }, 30_000).unref();
+  }
 
   // ---- validation ----------------------------------------------------------------------------
   function validateCreate(b) {
@@ -375,16 +382,8 @@ export function registerPayments(router, { store, webhooks, publicUrl }) {
     data.refunds[r.refund_id] = r;
     cap(data.refunds, 20000);
     touch();
-    if (r.status === "pending") {
-      setTimeout(() => {
-        r.status = "succeeded";
-        r.updated = now();
-        touch();
-        webhooks.emit(m, "refund_succeeded", "refund_details", refundView(r));
-      }, 10_000).unref();
-    } else {
-      webhooks.emit(m, r.status === "succeeded" ? "refund_succeeded" : "refund_failed", "refund_details", refundView(r));
-    }
+    if (r.status === "pending") r.settles_at = new Date(Date.now() + 10_000).toISOString();
+    else webhooks.emit(m, r.status === "succeeded" ? "refund_succeeded" : "refund_failed", "refund_details", refundView(r));
     return refundView(r);
   });
   router.post("/refunds/list", ({ req, body }) => {
@@ -498,10 +497,11 @@ export function registerPayments(router, { store, webhooks, publicUrl }) {
     const m = ownEvents(req, params.mid);
     const e = data.events[params.eid];
     if (!e || e.merchant_id !== m.merchant_id) throw notFound("Event");
-    const attempt = await webhooks.retry(e, m);
-    if (!attempt) throw badRequest("Set a webhook URL for this merchant first");
-    return { ...attempt, event_id: e.event_id, event_type: e.event_type };
+    const retry = webhooks.retry(e, m);
+    if (!retry) throw badRequest("Set a webhook URL for this merchant first");
+    const { event_id, event_type } = e;
+    return { after: async () => ({ ...(await retry()), event_id, event_type }) };
   });
 
-  return { settle, returnUrl, view, findPayment };
+  return { settle, returnUrl, view, findPayment, tick };
 }

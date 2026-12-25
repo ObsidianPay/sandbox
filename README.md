@@ -33,6 +33,19 @@ docker compose up -d --build        # in a container, data kept in a volume
 
 Put it behind a TLS proxy (Caddy, Traefik, Cloudflare) at `sandbox.obsidianpay.bz`.
 
+## On Vercel
+
+`api/index.mjs` and `vercel.json` run the same code as a serverless function. Instances don't share
+memory, so it needs Upstash Redis (add it from the Vercel Marketplace, which sets
+`KV_REST_API_URL` and `KV_REST_API_TOKEN`); without it the function refuses to start. Set
+`PUBLIC_URL` if it has its own domain.
+
+It behaves a little differently there:
+- delayed changes (deposits, escrow, expiry, pending refunds, webhook retries) happen on the next
+  request after they're due, so their webhooks can be late on a quiet sandbox;
+- a webhook's first delivery finishes before the response that caused it is sent;
+- requests take turns on the data, and the rate limit is counted per instance.
+
 ## What it does
 
 **Payments API:**

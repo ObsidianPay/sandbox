@@ -3,6 +3,7 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
+import { cap } from "./store.mjs";
 import { hmacHex, now, shortId } from "./util.mjs";
 
 const RETRY_DELAYS = [0, 30_000, 120_000, 600_000];
@@ -39,7 +40,10 @@ export async function checkWebhookUrl(raw, allowPrivate) {
 export function createWebhooks({ store, allowPrivate }) {
   const { data, touch } = store;
 
-  async function attempt(event, merchant) {
+  // With shared data, nothing is sent while it's locked: deliveries wait here for flush().
+  const outbox = [];
+
+  async function send(event, merchant) {
     const body = JSON.stringify(event.body);
     const record = { attempt_id: shortId("att_", 16), created: now(), delivery_attempt: event.attempts.length ? "automatic_retry" : "initial_attempt" };
     const problem = await checkWebhookUrl(merchant.webhook_url, allowPrivate);
@@ -62,11 +66,39 @@ export function createWebhooks({ store, allowPrivate }) {
         Object.assign(record, { is_delivery_successful: false, response: { status_code: null, body: e.message } });
       }
     }
+    return record;
+  }
+
+  function note(event, record) {
     event.attempts.push(record);
     event.is_delivery_successful = record.is_delivery_successful;
     touch();
+  }
+
+  async function attempt(event, merchant) {
+    const record = await send(event, merchant);
+    note(event, record);
     return record;
   }
+
+  /** Sends one queued delivery, then stores how it went and when to try again. */
+  async function deliver({ event, merchant }) {
+    const record = await send(event, merchant);
+    await store.transaction(() => {
+      const saved = data.events[event.event_id];
+      if (!saved) return;
+      note(saved, record);
+      const delay = RETRY_DELAYS[saved.attempts.length];
+      saved.next_attempt_at = record.is_delivery_successful || delay === undefined ? null : new Date(Date.now() + delay).toISOString();
+    });
+  }
+
+  const queue = (event, merchant) => {
+    // If this instance dies before delivering, tick() picks the event up again.
+    event.next_attempt_at = new Date(Date.now() + 60_000).toISOString();
+    outbox.push(structuredClone({ event, merchant }));
+    touch();
+  };
 
   function schedule(event, merchant, index = 0) {
     if (index >= RETRY_DELAYS.length) return;
@@ -98,13 +130,35 @@ export function createWebhooks({ store, allowPrivate }) {
       };
       event.body.event_id = event.event_id;
       data.events[event.event_id] = event;
+      cap(data.events, 2000);
       touch();
-      if (merchant.webhook_url) schedule(event, merchant);
+      if (merchant.webhook_url) {
+        if (store.shared) queue(event, merchant);
+        else schedule(event, merchant);
+      }
       return event;
     },
+    /** A manual retry, as work to run once the data is unlocked. */
     retry(event, merchant) {
       if (!merchant.webhook_url) return null;
-      return attempt(event, merchant).then((r) => ({ ...r, delivery_attempt: "manual_retry" }));
+      const copy = structuredClone({ event, merchant });
+      return async () => {
+        const record = await send(copy.event, copy.merchant);
+        await store.transaction(() => {
+          const saved = data.events[copy.event.event_id];
+          if (saved) note(saved, record);
+        });
+        return { ...record, delivery_attempt: "manual_retry" };
+      };
     },
+    /** Queues the retries that are due (shared data only; otherwise timers do it). */
+    tick() {
+      for (const event of Object.values(data.events)) {
+        const merchant = data.merchants[event.merchant_id];
+        if (event.next_attempt_at && Date.parse(event.next_attempt_at) <= Date.now() && merchant?.webhook_url) queue(event, merchant);
+      }
+    },
+    /** Delivers what's queued. */
+    flush: () => Promise.all(outbox.splice(0).map((d) => deliver(d).catch((e) => console.error("[sandbox] webhook", e)))),
   };
 }
